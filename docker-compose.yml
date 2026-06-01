@@ -1,0 +1,299 @@
+version: '3.8'
+
+services:
+  # ═══════════════════════════════════════════════════════════════
+  # DATABASES
+  # ═══════════════════════════════════════════════════════════════
+  
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    environment:
+      POSTGRES_DB: appdb
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - observability
+
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - observability
+
+  # ═══════════════════════════════════════════════════════════════
+  # OBSERVABILITY - METRICS
+  # ═══════════════════════════════════════════════════════════════
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=30d'
+      - '--web.enable-lifecycle'
+      - '--web.enable-admin-api'
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9090"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - observability
+    depends_on:
+      - postgres
+      - redis
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_INSTALL_PLUGINS: "grafana-clock-panel,grafana-simple-json-datasource"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - observability
+    depends_on:
+      - prometheus
+      - elasticsearch
+
+  # ═══════════════════════════════════════════════════════════════
+  # OBSERVABILITY - TRACING
+  # ═══════════════════════════════════════════════════════════════
+
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    container_name: jaeger
+    ports:
+      - "6831:6831/udp"      # Jaeger Agent (thrift compact)
+      - "6832:6832/udp"      # Jaeger Agent (thrift binary)
+      - "16686:16686"        # Jaeger UI
+      - "14268:14268"        # Jaeger Collector (HTTP)
+      - "14250:14250"        # gRPC
+    environment:
+      COLLECTOR_ZIPKIN_ENABLED: "true"
+      MEMORY_MAX_TRACES: 10000
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:16686"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - observability
+
+  # ═══════════════════════════════════════════════════════════════
+  # OBSERVABILITY - LOGGING
+  # ═══════════════════════════════════════════════════════════════
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.11.0
+    container_name: elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+      - ELASTIC_PASSWORD=elastic
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200 >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - observability
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.11.0
+    container_name: kibana
+    ports:
+      - "5601:5601"
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+      ELASTICSEARCH_USERNAME: elastic
+      ELASTICSEARCH_PASSWORD: elastic
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:5601/api/status >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - observability
+    depends_on:
+      - elasticsearch
+
+  logstash:
+    image: docker.elastic.co/logstash/logstash:8.11.0
+    container_name: logstash
+    ports:
+      - "5000:5000/tcp"
+      - "5000:5000/udp"
+      - "9600:9600"
+    volumes:
+      - ./logstash.conf:/usr/share/logstash/pipeline/logstash.conf:ro
+    environment:
+      "LS_JAVA_OPTS": "-Xmx256m -Xms256m"
+    networks:
+      - observability
+    depends_on:
+      - elasticsearch
+
+  # ═══════════════════════════════════════════════════════════════
+  # APPLICATION EXAMPLES
+  # ═══════════════════════════════════════════════════════════════
+
+  nodejs-app:
+    build:
+      context: ./apps/nodejs
+      dockerfile: Dockerfile
+    container_name: nodejs-app
+    ports:
+      - "3001:3001"
+    environment:
+      NODE_ENV: development
+      JAEGER_AGENT_HOST: jaeger
+      JAEGER_AGENT_PORT: 6831
+      PROMETHEUS_PUSHGATEWAY: prometheus:9091
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3001/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - observability
+    depends_on:
+      - prometheus
+      - jaeger
+      - postgres
+      - redis
+    volumes:
+      - ./apps/nodejs/src:/app/src:ro
+
+  python-app:
+    build:
+      context: ./apps/python
+      dockerfile: Dockerfile
+    container_name: python-app
+    ports:
+      - "8000:8000"
+    environment:
+      JAEGER_AGENT_HOST: jaeger
+      JAEGER_AGENT_PORT: 6831
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/appdb
+      REDIS_URL: redis://redis:6379
+      LOG_LEVEL: INFO
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - observability
+    depends_on:
+      - prometheus
+      - jaeger
+      - postgres
+      - redis
+    volumes:
+      - ./apps/python/src:/app/src:ro
+
+  # ═══════════════════════════════════════════════════════════════
+  # LOAD TESTING
+  # ═══════════════════════════════════════════════════════════════
+
+  load-tester:
+    image: grafana/k6:latest
+    container_name: load-tester
+    volumes:
+      - ./load-tests:/scripts:ro
+    networks:
+      - observability
+    depends_on:
+      - nodejs-app
+      - python-app
+    # Comando: docker-compose run load-tester run /scripts/test.js
+
+  # ═══════════════════════════════════════════════════════════════
+  # MONITORING - NODE EXPORTER
+  # ═══════════════════════════════════════════════════════════════
+
+  node-exporter:
+    image: prom/node-exporter:latest
+    container_name: node-exporter
+    ports:
+      - "9100:9100"
+    command:
+      - '--path.procfs=/host/proc'
+      - '--path.rootfs=/'
+      - '--path.sysfs=/host/sys'
+      - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    networks:
+      - observability
+
+  # ═══════════════════════════════════════════════════════════════
+  # MONITORING - CADVISOR (Container Metrics)
+  # ═══════════════════════════════════════════════════════════════
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:latest
+    container_name: cadvisor
+    ports:
+      - "8080:8080"
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    networks:
+      - observability
+    privileged: true
+
+networks:
+  observability:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  prometheus_data:
+  grafana_data:
+  elasticsearch_data:
